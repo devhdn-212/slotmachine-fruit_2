@@ -106,23 +106,24 @@
     return Math.min(Math.max(base * mod.hit, 0.001), 0.95)
   }
 
-  // calcWin per simbol — pakai betAmount dari picks
+  // calcWin per simbol — flat: symBet × pay
+  // symBet = cnt × betGlobal
+  // payout = symBet × pay (tidak pakai volMod.pay supaya sesuai ekspektasi)
   function calcWin(betAmount: number, symId: string, vol: VolTier): number {
     const def = BY_ID[symId]
-    const base = betAmount * def.pay
-    const mod = VOL_MOD[vol.id] ?? VOL_MOD['medium']
-    const adjusted = base * mod.pay
-    const capped = Math.min(adjusted, betAmount * vol.maxWinMult)
+    const raw = betAmount * def.pay
+    const capped = Math.min(raw, betAmount * vol.maxWinMult)
     return Math.floor(capped)
   }
 
-  // calcTotalWin untuk multi-pick — jumlah semua simbol yang landed
+  // calcMultiWin — sum: cnt × bet × pay per simbol menang
   function calcMultiWin(landedSyms: string[], vol: VolTier): number {
     let total = 0
     for (const sym of landedSyms) {
-      const betForSym = picks[sym] ?? 0
-      if (betForSym > 0) {
-        total += calcWin(betForSym, sym, vol)
+      const cnt = picks[sym] ?? 0
+      if (cnt > 0) {
+        const symBet = cnt * bet
+        total += calcWin(symBet, sym, vol)
       }
     }
     return total
@@ -170,44 +171,59 @@
   let centerNum   = $state('--')
   let flashWin    = $state(false)
   let volId       = $state('medium')
-  let isNearMiss  = $state(false)
+  let isNearMiss  = $state(false)  // hanya visual, tidak ada kategori NEAR
 
   // ── Multi-pick system ─────────────────────────────
-  // picked: Record<symId, betAmount> — bisa pilih multiple simbol
-  // setiap simbol punya bet sendiri
-  const BET_OPTIONS = [5,10,15,20,30,40,50,100]  // nilai bet per simbol
-  let picks = $state<Record<string, number>>({})  // {symId: betValue}
+  // picks = {symId: clickCount} — klik simbol +1 (max 99)
+  // bet global pakai BET_STEPS
+  // payout = clickCount × bet × pay × volMod
+  const BET_STEPS_PICK = [500,800,1000,1500,2000,2500,3000,3500,4000,4500,5000,10000,20000,30000,40000,50000]
+  let bet   = $state(500)
+  let picks = $state<Record<string, number>>({})  // {symId: clickCount}
 
-  // Total bet = jumlah semua bet per simbol yang dipilih
-  let totalPickBet = $derived(Object.values(picks).reduce((a,b)=>a+b,0))
-  // Untuk backward compat
-  let bet = $derived(totalPickBet || 0)
-  let picked = $derived(Object.keys(picks)[0] ?? 'apple')  // simbol pertama untuk display
+  // Total bet = sum(clickCount × bet) per simbol
+  let totalPickBet = $derived(
+    Object.values(picks).reduce((a, cnt) => a + cnt * bet, 0)
+  )
+  let picked = $derived(Object.keys(picks)[0] ?? 'apple')
+
+  function changeBetStep(d: number) {
+    if (spinning) return
+    const idx = BET_STEPS_PICK.indexOf(bet)
+    bet = BET_STEPS_PICK[Math.max(0, Math.min(BET_STEPS_PICK.length-1, idx+d))]
+    playClick()
+  }
 
   function togglePick(symId: string) {
     if (spinning) return
-    const current = picks[symId]
-    if (current !== undefined) {
-      // Sudah dipilih — hapus
-      const newPicks = {...picks}
-      delete newPicks[symId]
-      picks = newPicks
-    } else {
-      // Belum dipilih — tambah dengan default bet
-      picks = {...picks, [symId]: BET_OPTIONS[2]} // default 15
+    const cur = picks[symId] ?? 0
+    if (cur >= 99) {
+      const p = {...picks}; delete p[symId]; picks = p
+      playClick()
+      return
     }
+    // Cek apakah totalPickBet + bet masih <= credit
+    const newTotal = totalPickBet + bet  // tambah 1 klik = +bet
+    if (newTotal > credit) {
+      msg = `⚠️ Total bet melebihi credit (${fmt(credit)})`
+      return
+    }
+    picks = {...picks, [symId]: cur + 1}
     playClick()
   }
 
-  function setPickBet(symId: string, val: number) {
+  function resetPick(symId: string, e: MouseEvent) {
+    e.stopPropagation()
     if (spinning) return
-    picks = {...picks, [symId]: val}
+    const p = {...picks}; delete p[symId]; picks = p
     playClick()
   }
+
+
 
   type HistoryEntry = {
     round:number; result:'WIN'|'LOSE'|'NEAR'
-    sym:string; emoji:string; bet:number
+    sym:string; emoji:string; symBet:number
     win:number; credit:number; vol:string
   }
   let history     = $state<HistoryEntry[]>([])
@@ -227,17 +243,17 @@
   // Multi-pick derived
   let pickedDef    = $derived(BY_ID[picked] ?? SYMDEFS[0])
   let pickedHR     = $derived(getSymHitRate(picked, todayVol))
-  // Potential win = jumlah semua simbol: betSim × pay × volMod
-  let potentialWinAll = $derived(
-    Object.entries(picks).map(([sid, b]) => {
-      const mod = VOL_MOD[volId] ?? VOL_MOD['medium']
-      return Math.floor(b * (BY_ID[sid]?.pay ?? 1) * mod.pay)
-    }).reduce((a,b)=>a+b, 0)
+  // Potential win per simbol = clickCount × bet × pay × volMod
+  let potentialWin = $derived(
+    Object.entries(picks).reduce((total, [sid, cnt]) => {
+      const symBet = cnt * bet
+      const win = Math.floor(symBet * (BY_ID[sid]?.pay ?? 1))
+      return total + win
+    }, 0)
   )
-  let potentialWin = $derived(potentialWinAll)
   let houseProfit = $derived(totalBet - totalPayout)
   let memberProfit= $derived(totalPayout - totalBet)
-  let winRate     = $derived(round > 0 ? Math.round(totalWin/round*100) : 0)
+  let winRate     = $derived(totalWin + totalLose > 0 ? Math.round(totalWin/(totalWin+totalLose)*100) : 0)
   let actualRTP   = $derived(totalBet > 0 ? Math.round(totalPayout/totalBet*100) : 0)
 
   // autospin
@@ -506,17 +522,9 @@
   function playLose() { playTone(220,0.1,'sawtooth',0.2); setTimeout(()=>playTone(180,0.15,'sawtooth',0.15),100) }
 
   // ── Controls ───────────────────────────────────────
-  // changeBet per simbol — dipakai di tab spin untuk adjust bet simbol aktif
-  function changeBet(d: number) {
-    if (spinning) return
-    const firstPick = Object.keys(picks)[0]
-    if (!firstPick) return
-    const cur = picks[firstPick] ?? BET_OPTIONS[2]
-    const idx = BET_OPTIONS.indexOf(cur)
-    const newIdx = Math.max(0, Math.min(BET_OPTIONS.length-1, idx+d))
-    setPickBet(firstPick, BET_OPTIONS[newIdx])
-  }
+
   function selectPick(id:string) { togglePick(id) }
+  function changeBet(d:number) { changeBetStep(d) }
   function selectVol(id:string)  { if(spinning)return; volId=id; playClick() }
 
   function startAuto() {
@@ -554,7 +562,9 @@
   async function doSpin() {
     const pickedIds = Object.keys(picks)
     if(spinning || pickedIds.length === 0 || credit < totalPickBet) return
-    spinning=true; credit -= totalPickBet
+    spinning=true
+    credit -= totalPickBet
+    totalBet += totalPickBet   // update di awal supaya sinkron dengan credit
     winAmount=0; msg=''; isNearMiss=false
     centerLabel='BERPUTAR...'; centerNum='--'; flashWin=false
     playCoin()
@@ -563,21 +573,85 @@
 
     // Tentukan apakah ada simbol yang menang
     // Cek tiap simbol yang dipilih — mana yang hitRate-nya terpenuhi
-    const winningSyms: string[] = []
+    // Per spin hanya 1 simbol yang bisa menang
+    // Tentukan dengan weighted random berdasarkan hitRate masing-masing
+    // Total probability = sum semua hitRate
+    // Random satu kali → tentukan apakah menang dan simbol mana
+    const symHitRates: {sid: string, hr: number}[] = []
     for (const sid of pickedIds) {
-      const hr = getSymHitRate(sid, vol)
-      if (Math.random() < hr) winningSyms.push(sid)
+      if (!picks[sid] || picks[sid] <= 0) continue
+      symHitRates.push({ sid, hr: getSymHitRate(sid, vol) })
     }
 
-    // Pilih target untuk animasi pointer:
-    // Kalau ada yang menang → berhenti di salah satu simbol menang
-    // Kalau tidak ada → near miss atau lose
-    const primaryTarget = winningSyms.length > 0 ? winningSyms[0] : pickedIds[0]
-    const willWin = winningSyms.length > 0
+    let winnerSym: string | null = null
+    // Cek satu per satu — tiap simbol punya peluang independen
+    // Tapi hanya ambil SATU winner (yang pertama kena)
+    const shuffled = [...symHitRates].sort(() => Math.random() - 0.5) // acak urutan cek
+    for (const { sid, hr } of shuffled) {
+      if (Math.random() < hr) {
+        winnerSym = sid
+        break  // stop di winner pertama
+      }
+    }
 
-    const steps = willWin
-      ? getWinningSteps(currentPos, board, primaryTarget)
-      : getLosingSteps(currentPos, board, primaryTarget)
+    const winningSyms: string[] = winnerSym ? [winnerSym] : []
+    const primaryTarget = winnerSym ?? pickedIds[0]
+    const willWin = winnerSym !== null
+
+    // Tentukan posisi berhenti yang pasti benar
+    const total = BORDER_POS.length
+    let targetPos: number
+    let finalBoard = board.map(row => [...row])  // copy board
+
+    if (willWin) {
+      // Pilih posisi target — cari posisi primaryTarget di board
+      // kalau tidak ada, inject ke posisi yang belum ditempati picked lain
+      const existingPos = BORDER_POS.findIndex(p => finalBoard[p.r][p.c] === primaryTarget)
+      if (existingPos !== -1) {
+        targetPos = existingPos
+      } else {
+        // Inject ke posisi yang aman (bukan currentPos, minimal 8 langkah ke depan)
+        targetPos = (currentPos + 8 + Math.floor(Math.random() * (total - 16))) % total
+        const tp = BORDER_POS[targetPos]
+        finalBoard[tp.r][tp.c] = primaryTarget
+      }
+    } else {
+      // Kalah — pilih posisi yang bukan pickedIds
+      const losePositions = BORDER_POS
+        .map((p,i) => ({i, sym: finalBoard[p.r][p.c]}))
+        .filter(x => !pickedIds.includes(x.sym ?? ''))
+      if (losePositions.length > 0) {
+        // Near miss check — 15% chance berhenti sebelum picked
+        const nearMissChance = Math.random() < 0.15
+        if (nearMissChance) {
+          const pickedPositions = BORDER_POS
+            .map((p,i) => ({i, sym: finalBoard[p.r][p.c]}))
+            .filter(x => pickedIds.includes(x.sym ?? ''))
+          if (pickedPositions.length > 0) {
+            const randPicked = pickedPositions[Math.floor(Math.random() * pickedPositions.length)]
+            targetPos = (randPicked.i - 1 + total) % total
+            // pastikan targetPos bukan picked
+            if (pickedIds.includes(finalBoard[BORDER_POS[targetPos].r][BORDER_POS[targetPos].c] ?? '')) {
+              targetPos = losePositions[Math.floor(Math.random() * losePositions.length)].i
+            }
+          } else {
+            targetPos = losePositions[Math.floor(Math.random() * losePositions.length)].i
+          }
+        } else {
+          targetPos = losePositions[Math.floor(Math.random() * losePositions.length)].i
+        }
+      } else {
+        targetPos = (currentPos + 8) % total
+      }
+    }
+
+    // Update board dengan finalBoard
+    board = finalBoard
+
+    // Hitung steps — minimal 1 putaran penuh + jarak ke targetPos
+    let steps = (targetPos - currentPos + total) % total
+    if (steps < 10) steps += total
+    steps += total  // selalu minimal 1 putaran
 
     await new Promise<void>(resolve => {
       let step=0
@@ -595,12 +669,17 @@
     const landed = board[BORDER_POS[currentPos].r][BORDER_POS[currentPos].c]!
     round++
 
-    if(willWin && winningSyms.includes(landed)) {
+    // willWin sudah dijamin pointer berhenti di winningSyms[0]
+    // landed === primaryTarget === winningSyms[0]
+    if(willWin) {
       // MENANG — hitung win semua simbol yang landed
       const win = calcMultiWin(winningSyms, vol)
       credit+=win; winAmount=win; centerNum=String(win); centerLabel='WIN!'
       flashWin=true; playWin(win)
-      totalWin++; totalBet+=totalPickBet; totalPayout+=win
+      totalWin += winningSyms.length
+      totalLose += (pickedIds.length - winningSyms.length)
+      // totalBet sudah di-update di awal doSpin
+      totalPayout += win
 
       // Detail per simbol
       const winDetails = winningSyms.map(sid => {
@@ -609,8 +688,31 @@
         return `${BY_ID[sid].emoji}+${fmt(w)}`
       }).join(' ')
 
-      history=[{round,result:'WIN',sym:winningSyms[0],emoji:BY_ID[winningSyms[0]].emoji,
-        bet:totalPickBet,win,credit,vol:vol.label},...history].slice(0,50)
+      // History per simbol — credit dihitung per langkah:
+      // tiap simbol: kurangi symBet, tambah win kalau menang
+      const creditBeforeSpin = credit - win + totalPickBet
+      const newEntries: HistoryEntry[] = []
+      let runningCredit = creditBeforeSpin
+
+      // Urutkan: winner dulu, loser setelahnya
+      const sortedPicks = [...pickedIds].sort((a,b) =>
+        (winningSyms.includes(b) ? 1 : 0) - (winningSyms.includes(a) ? 1 : 0)
+      )
+
+      for (const sid of sortedPicks) {
+        const def = BY_ID[sid]
+        const cnt = picks[sid] ?? 0
+        const symBet = cnt * bet
+        const isWinner = winningSyms.includes(sid)
+        const symWin = isWinner ? calcWin(symBet, sid, vol) : 0
+        runningCredit = runningCredit - symBet + symWin
+        newEntries.push({
+          round, result: isWinner ? 'WIN' : 'LOSE',
+          sym: sid, emoji: def.emoji, symBet,
+          win: symWin, credit: runningCredit, vol: vol.label
+        })
+      }
+      history = [...newEntries, ...history].slice(0, 50)
 
       if(win>=totalPickBet*vol.maxWinMult*0.8) msg=`🎰 MAX WIN!! ${winDetails}`
       else if(win>=totalPickBet*50) msg=`!! JACKPOT !! ${winDetails}`
@@ -620,25 +722,42 @@
       setTimeout(()=>{flashWin=false},2000)
 
     } else {
-      // CEK near miss
+      // CEK near miss — cek posisi sebelah currentPos
       const nextPos=(currentPos+1)%BORDER_POS.length
       const nextSym=board[BORDER_POS[nextPos].r][BORDER_POS[nextPos].c]
       const prevPos=(currentPos-1+BORDER_POS.length)%BORDER_POS.length
       const prevSym=board[BORDER_POS[prevPos].r][BORDER_POS[prevPos].c]
+      // Near miss = efek visual saja, tetap LOSE
       const nearMissHit = pickedIds.includes(nextSym??'') || pickedIds.includes(prevSym??'')
-
       if(nearMissHit) {
-        isNearMiss=true; centerNum='😱'; centerLabel='Hampir!'
+        isNearMiss = true
         const nearSym = pickedIds.includes(nextSym??'') ? nextSym : prevSym
+        centerNum='😱'; centerLabel='Hampir!'
         msg=`Hampir! ${BY_ID[nearSym??'']?.emoji??''} ada di sebelahnya...`
-        playNearMiss(); totalLose++; totalNear++; totalBet+=totalPickBet
+        playNearMiss()
       } else {
+        isNearMiss = false
         centerNum='0'; centerLabel='Tidak menang'
         msg='Tidak menang. Coba lagi!'; playLose()
-        totalLose++; totalBet+=totalPickBet
       }
-      history=[{round,result:isNearMiss?'NEAR':'LOSE',sym:pickedIds[0],
-        emoji:BY_ID[pickedIds[0]]?.emoji??'',bet:totalPickBet,win:0,credit,vol:vol.label},...history].slice(0,50)
+      // Semua = LOSE (near miss juga lose)
+      totalLose += pickedIds.length
+      // totalBet sudah di-update di awal doSpin
+
+      // History semua LOSE
+      const creditBeforeLose = credit + totalPickBet
+      const loseEntries: HistoryEntry[] = []
+      let runningCreditLose = creditBeforeLose
+      for (const sid of pickedIds) {
+        const symBet = (picks[sid] ?? 0) * bet
+        runningCreditLose -= symBet
+        loseEntries.push({
+          round, result: 'LOSE',
+          sym: sid, emoji: BY_ID[sid]?.emoji ?? '',
+          symBet, win: 0, credit: runningCreditLose, vol: vol.label
+        })
+      }
+      history = [...loseEntries, ...history].slice(0, 50)
     }
 
     spinning=false
@@ -795,22 +914,29 @@
 
 
 
-  <!-- Pick simbol — multi-pick dengan bet per simbol -->
+  <!-- Pick simbol — klik +1, bet global × klik = taruhan simbol -->
   <div class="section-lbl" style="margin-bottom:4px">
     PILIH SIMBOL
     {#if Object.keys(picks).length > 0}
-      <span class="picks-total">· {Object.keys(picks).length} dipilih · Total bet: {fmt(totalPickBet)}</span>
+      <span class="picks-total">· Total bet: {fmt(totalPickBet)}</span>
+    {:else}
+      <span style="color:#555;font-size:9px"> · Klik simbol untuk pasang</span>
     {/if}
   </div>
   <div class="sym-slider">
     {#each SYMDEFS as def}
-      {@const isPicked = picks[def.id] !== undefined}
-      {@const betVal = picks[def.id] ?? 0}
+      {@const cnt = picks[def.id] ?? 0}
+      {@const isPicked = cnt > 0}
+      {@const symBet = cnt * bet}
       {@const hr = getSymHitRate(def.id, todayVol)}
-      {@const potWin = isPicked ? Math.floor(betVal * def.pay * (VOL_MOD[volId]?.pay ?? 1)) : 0}
-      <div class="sym-card" class:sym-card-selected={isPicked}>
-        <button class="sym-btn" class:selected={isPicked}
-          onclick={()=>selectPick(def.id)} disabled={spinning}>
+      {@const potWin = isPicked ? Math.floor(symBet * def.pay) : 0}
+      <div class="sym-card" class:sym-card-active={isPicked}>
+        <button
+          class="sym-btn"
+          class:sym-picked={isPicked}
+          onclick={()=>selectPick(def.id)}
+          disabled={spinning}
+        >
           {#if def.id==='bar'}
             <div class="sym-bar"><div class="sb-top">BAR</div><div class="sb-mid">×100</div></div>
           {:else if def.id==='sev77'}
@@ -819,23 +945,21 @@
             <span class="sym-em">{def.emoji}</span>
           {/if}
           <div class="sym-pay">×{def.pay}</div>
-          <div class="sym-hit">{(hr*100).toFixed(1)}%</div>
+          <div class="sym-hr">{(hr*100).toFixed(1)}%</div>
         </button>
+
         {#if isPicked}
-          <!-- Bet selector per simbol -->
-          <div class="sym-bet-row">
-            {#each BET_OPTIONS as bopt}
-              <button
-                class="sym-bet-opt"
-                class:sym-bet-sel={betVal===bopt}
-                onclick={()=>setPickBet(def.id, bopt)}
-                disabled={spinning}
-              >{bopt}</button>
-            {/each}
+          <div class="sym-info-row">
+            <!-- klik count badge -->
+            <div class="sym-cnt-badge" title="Klik lagi untuk +1">{cnt}×</div>
+            <!-- bet simbol = cnt × bet -->
+            <div class="sym-betval">{fmt(symBet)}</div>
+            <!-- reset -->
+            <button class="sym-reset" onclick={(e)=>resetPick(def.id, e)} disabled={spinning} title="Reset">×</button>
           </div>
-          <div class="sym-pot-win">
-            Win: <span class="sym-pot-val">{fmt(potWin)}</span>
-          </div>
+          <div class="sym-pot">Win: <span class="sym-pot-val">{fmt(potWin)}</span></div>
+        {:else}
+          <div class="sym-tap">+</div>
         {/if}
       </div>
     {/each}
@@ -914,27 +1038,46 @@
       <!-- Summary picks -->
       {#if Object.keys(picks).length > 0}
       <div class="picks-summary">
-        {#each Object.entries(picks) as [sid, bval]}
+        {#each Object.entries(picks) as [sid, cnt]}
           {@const def = BY_ID[sid]}
-          {@const potW = Math.floor(bval * def.pay * (VOL_MOD[volId]?.pay ?? 1))}
+          {@const symBet = cnt * bet}
+          {@const potW = Math.floor(symBet * def.pay)}
           <div class="pick-chip">
             {#if def.id==='bar'}<span class="chip-bar">BAR</span>
             {:else if def.id==='sev77'}<span class="chip-77">77</span>
             {:else}<span class="chip-em">{def.emoji}</span>{/if}
-            <span class="chip-bet">{bval}</span>
+            <span class="chip-cnt">{cnt}×</span>
+            <span class="chip-arrow">×</span>
+            <span class="chip-bet">{fmt(bet)}</span>
+            <span class="chip-arrow">=</span>
+            <span class="chip-sybet">{fmt(symBet)}</span>
             <span class="chip-arrow">→</span>
             <span class="chip-win">{fmt(potW)}</span>
           </div>
         {/each}
         <div class="picks-total-row">
-          Bet <strong>{fmt(totalPickBet)}</strong> · Win jika semua kena: <strong class="pot-all">{fmt(potentialWin)}</strong>
+          Total bet <strong>{fmt(totalPickBet)}</strong>
+          {#each Object.entries(picks) as [sid, cnt]}
+            {@const def = BY_ID[sid]}
+            {@const potW = Math.floor(cnt * bet * def.pay)}
+            <span class="pick-pot-item">
+              · {def.emoji} kena → <span class="pick-pot-win">+{fmt(potW)}</span>
+            </span>
+          {/each}
         </div>
       </div>
       {/if}
       <div class="spin-row">
         <div class="bet-group">
-          <div class="lbl">TOTAL BET</div>
-          <div class="bet-val-lg">{fmt(totalPickBet)}</div>
+          <div class="lbl">BET</div>
+          <div class="bet-controls">
+            <button class="btn" onclick={()=>changeBet(-1)} disabled={spinning}>-</button>
+            <div class="led bet-led">{fmt(bet)}</div>
+            <button class="btn" onclick={()=>changeBet(1)} disabled={spinning}>+</button>
+          </div>
+          {#if Object.keys(picks).length > 0}
+            <div class="total-bet-lbl">Total: {fmt(totalPickBet)}</div>
+          {/if}
         </div>
         <button class="btn-spin" onclick={doSpin} disabled={spinning||Object.keys(picks).length===0||credit<totalPickBet}>
           {spinning ? '...' : 'SPIN'}
@@ -1058,64 +1201,71 @@
 
   <!-- Info Win Panel — collapsible -->
   <details class="info-panel">
-  <summary class="info-summary">💡 INFO TARUHAN · {fmt(bet)} × {pickedDef.pay} = {fmt(potentialWin)}</summary>
+  <summary class="info-summary">
+    💡 INFO TARUHAN
+    {#if Object.keys(picks).length > 0}
+      · Bet {fmt(bet)} · {Object.keys(picks).length} simbol
+    {/if}
+  </summary>
+  {#if Object.keys(picks).length === 0}
+    <div class="info-content" style="padding:12px 14px;color:#666;font-size:12px">Pilih simbol untuk melihat info taruhan</div>
+  {:else}
     <div class="info-content">
-      <div class="info-formula">
-        <span class="info-bet">{fmt(bet)}</span>
-        <span class="info-op">×</span>
-        <span class="info-pay">{pickedDef.pay}</span>
-        <span class="info-op">=</span>
-        <span class="info-result">{fmt(potentialWin)}</span>
+      <!-- Tabel per simbol -->
+      <div class="info-sym-table">
+        {#each Object.entries(picks) as [sid, cnt]}
+          {@const def = BY_ID[sid]}
+          {@const symBet = cnt * bet}
+          {@const hr = getSymHitRate(sid, todayVol)}
+          {@const potW = Math.floor(symBet * def.pay)}
+          <div class="info-sym-row">
+            <div class="info-sym-icon">
+              {#if def.id==='bar'}<span class="ibar">BAR</span>
+              {:else if def.id==='sev77'}<span class="i77">77</span>
+              {:else}{def.emoji}{/if}
+            </div>
+            <div class="info-sym-detail">
+              <div class="info-sym-name">{def.label}</div>
+              <div class="info-sym-formula">
+                {cnt}× × {fmt(bet)} = <span class="isy-bet">{fmt(symBet)}</span>
+                → win <span class="isy-win">+{fmt(potW)}</span>
+              </div>
+            </div>
+            <div class="info-sym-right">
+              <div class="info-sym-hr">Hit {(hr*100).toFixed(1)}%</div>
+              <div class="info-sym-pay">×{def.pay}</div>
+            </div>
+          </div>
+        {/each}
       </div>
-      <div class="info-desc">
-        Bet <strong>{fmt(bet)}</strong> pilih
-        {#if pickedDef.id === 'bar'}
-          <strong>BAR</strong>
-        {:else if pickedDef.id === 'sev77'}
-          <strong>77</strong>
-        {:else}
-          {pickedDef.emoji} <strong>{pickedDef.label}</strong>
-        {/if}
-        → kalau menang dapat
-        <strong class="info-win-amount">Rp {fmt(potentialWin)}</strong>
-      </div>
-      <div class="info-stats">
-        <div class="info-stat">
-          <div class="info-stat-label">Peluang Menang</div>
-          <div class="info-stat-val">{(pickedHR*100).toFixed(2)}%</div>
-          <div class="info-stat-sub">~1 dari {Math.round(1/pickedHR)} spin</div>
+      <!-- Summary -->
+      <div class="info-summary-box">
+        <div class="isb-row">
+          <span class="isb-label">Total bet per spin</span>
+          <span class="isb-val">{fmt(totalPickBet)}</span>
         </div>
-        <div class="info-stat-div"></div>
-        <div class="info-stat">
-          <div class="info-stat-label">Jika Kalah</div>
-          <div class="info-stat-val loss-val">-{fmt(bet)}</div>
-          <div class="info-stat-sub">bet hangus</div>
+        <div class="isb-row">
+          <span class="isb-label">Jika SEMUA simbol kena</span>
+          <span class="isb-win">{fmt(potentialWin)}</span>
         </div>
-        <div class="info-stat-div"></div>
-        <div class="info-stat">
-          <div class="info-stat-label">Jika Menang</div>
-          <div class="info-stat-val win-val">+{fmt(potentialWin)}</div>
-          <div class="info-stat-sub">×{pickedDef.pay} dari bet</div>
+        <div class="isb-row">
+          <span class="isb-label">Jika TIDAK ADA yang kena</span>
+          <span class="isb-lose">-{fmt(totalPickBet)}</span>
         </div>
-        <div class="info-stat-div"></div>
-        <div class="info-stat">
-          <div class="info-stat-label">Volatility</div>
-          <div class="info-stat-val">{todayVol.label}</div>
-          <div class="info-stat-sub">RTP {Math.round(todayVol.rtp*100)}%</div>
+        <div class="isb-row">
+          <span class="isb-label">Volatility</span>
+          <span class="isb-val">{todayVol.label} · RTP {Math.round(todayVol.rtp*100)}%</span>
         </div>
-      </div>
-      <div class="info-note">
-        Rata-rata menang setiap <strong>{Math.round(1/pickedHR)}</strong> spin ·
-        Modal <strong>{fmt(bet * Math.round(1/pickedHR))}</strong> untuk 1 kemenangan
       </div>
     </div>
+  {/if}
   </details>
 
   <!-- Stats -->
   <div class="stats-bar">
     <div class="stat-box win-stat"><div class="stat-label">WIN</div><div class="stat-val">{totalWin}</div></div>
-    <div class="stat-box near-stat"><div class="stat-label">NEAR MISS</div><div class="stat-val">{totalNear}</div></div>
     <div class="stat-box lose-stat"><div class="stat-label">LOSE</div><div class="stat-val">{totalLose}</div></div>
+    <div class="stat-box"><div class="stat-label">SPIN</div><div class="stat-val">{round}</div></div>
     <div class="stat-box"><div class="stat-label">WIN RATE</div><div class="stat-val">{winRate}%</div></div>
   </div>
 
@@ -1127,14 +1277,14 @@
       <div class="profit-val" class:profit-pos={houseProfit>=0} class:profit-neg={houseProfit<0}>
         {houseProfit>=0?'+':''}{fmt(houseProfit)}
       </div>
-      <div class="profit-sub">Total bet {fmt(totalBet)} · Actual RTP {actualRTP}%</div>
+      <div class="profit-sub">Total bet {fmt(totalBet)} · RTP {actualRTP}% · {round} spin</div>
     </div>
     <div class="profit-box member-box">
       <div class="profit-label">👤 MEMBER PROFIT</div>
       <div class="profit-val" class:profit-pos={memberProfit>=0} class:profit-neg={memberProfit<0}>
         {memberProfit>=0?'+':''}{fmt(memberProfit)}
       </div>
-      <div class="profit-sub">Payout {fmt(totalPayout)} · {round} spin</div>
+      <div class="profit-sub">Payout {fmt(totalPayout)} · Win {totalWin} simbol</div>
     </div>
   </div>
   {/if}
@@ -1145,10 +1295,10 @@
     <div class="history-title">RIWAYAT SPIN</div>
     <div class="history-list">
       {#each history as h}
-        <div class="h-row" class:h-win={h.result==='WIN'} class:h-lose={h.result==='LOSE'} class:h-near={h.result==='NEAR'}>
+        <div class="h-row" class:h-win={h.result==='WIN'} class:h-lose={h.result==='LOSE'} >
           <div class="h-round">#{h.round}</div>
-          <div class="h-badge" class:badge-win={h.result==='WIN'} class:badge-lose={h.result==='LOSE'} class:badge-near={h.result==='NEAR'}>
-            {h.result==='NEAR'?'NEAR':h.result}
+          <div class="h-badge" class:badge-win={h.result==='WIN'} class:badge-lose={h.result==='LOSE'}>
+            {h.result}
           </div>
           <div class="h-sym">
             {#if h.sym==='bar'}<span class="h-bar">BAR</span>
@@ -1156,8 +1306,13 @@
             {:else}{h.emoji}{/if}
           </div>
           <div class="h-vol">{h.vol}</div>
-          <div class="h-detail">Bet <span class="h-num">{fmt(h.bet)}</span>
-            {#if h.result==='WIN'}→ <span class="h-win-num">+{fmt(h.win)}</span>{/if}
+          <div class="h-detail">
+            Bet <span class="h-num">{fmt(h.symBet)}</span>
+            {#if h.result==='WIN'}
+              → <span class="h-win-num">+{fmt(h.win)}</span>
+            {:else}
+              → <span class="h-lose-num">-{fmt(h.symBet)}</span>
+            {/if}
           </div>
           <div class="h-credit">{fmt(h.credit)}</div>
         </div>
@@ -1511,31 +1666,37 @@
 
   /* Paytable */
   .section-lbl{font-size:10px;color:#aaa;text-align:center;margin-top:10px;margin-bottom:6px}
-  /* Sym slider — multi-pick */
+  /* Sym slider — tap to bet */
   .picks-total{color:#ffd700;font-weight:700}
-  .sym-slider{display:flex;gap:6px;overflow-x:auto;padding:4px 2px 8px;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+  .sym-slider{display:flex;gap:8px;overflow-x:auto;padding:4px 2px 10px;scrollbar-width:none;-webkit-overflow-scrolling:touch}
   .sym-slider::-webkit-scrollbar{display:none}
-  .sym-card{display:flex;flex-direction:column;align-items:center;gap:4px;min-width:72px;flex:0 0 72px}
-  .sym-card-selected{min-width:80px;flex:0 0 80px}
-  .sym-btn{width:100%;background:#0d0d1a;border:2px solid #333;border-radius:8px;padding:6px 4px;cursor:pointer;transition:all 0.15s;color:white;display:flex;flex-direction:column;align-items:center;gap:2px}
-  .sym-btn:hover:not(:disabled){border-color:#ffd700;background:#1a1a00}
-  .sym-btn.selected{border-color:#ffd700;background:#2a2000;box-shadow:0 0 10px #ffd70088}
-  .sym-btn:disabled{opacity:0.5;cursor:not-allowed}
-  .sym-em{font-size:26px;line-height:1}
-  .sym-77{font-size:18px;font-weight:800;color:#ff3300;line-height:1}
-  .sym-bar{width:44px}
+  .sym-card{display:flex;flex-direction:column;align-items:center;gap:3px;flex:0 0 68px;min-width:68px}
+  .sym-card-active{flex:0 0 68px;min-width:68px}
+  .sym-btn{width:100%;background:#0d0d1a;border:2px solid #333;border-radius:10px;padding:8px 4px 6px;cursor:pointer;transition:all 0.12s;color:white;display:flex;flex-direction:column;align-items:center;gap:3px;position:relative}
+  .sym-btn:hover:not(:disabled){border-color:#aaa;background:#1a1a1a;transform:scale(1.04)}
+  .sym-btn.sym-picked{border-color:#ffd700;background:#1a1500;box-shadow:0 0 14px #ffd70066}
+  .sym-btn:disabled{opacity:0.5;cursor:not-allowed;transform:none}
+  .sym-btn:active:not(:disabled){transform:scale(0.96)}
+  .sym-em{font-size:28px;line-height:1}
+  .sym-77{font-size:20px;font-weight:800;color:#ff3300;line-height:1}
+  .sym-bar{width:46px}
   .sb-top{background:#fff;color:#000;font-size:8px;font-weight:800;text-align:center;padding:2px;letter-spacing:1px;border-radius:3px 3px 0 0}
   .sb-mid{background:#cc2200;color:#fff;font-size:9px;font-weight:800;text-align:center;padding:2px;border-radius:0 0 3px 3px}
   .sym-pay{font-size:11px;color:#ffd700;font-weight:700;line-height:1}
-  .sym-hit{font-size:9px;color:#888;line-height:1}
-  /* Bet per simbol */
-  .sym-bet-row{display:flex;flex-wrap:wrap;gap:2px;justify-content:center;width:100%}
-  .sym-bet-opt{background:#111;color:#666;border:1px solid #333;border-radius:3px;padding:1px 4px;font-size:9px;cursor:pointer;font-family:monospace;transition:all 0.1s}
-  .sym-bet-opt:hover:not(:disabled){border-color:#ffd700;color:#ffd700}
-  .sym-bet-opt.sym-bet-sel{background:#2a2000;border-color:#ffd700;color:#ffd700;font-weight:700}
-  .sym-bet-opt:disabled{opacity:0.4;cursor:not-allowed}
-  .sym-pot-win{font-size:9px;color:#00ff88;text-align:center;font-family:monospace}
-  .sym-pot-val{font-weight:700}
+  .sym-hr{font-size:9px;color:#666;line-height:1}
+  /* Badge nilai bet */
+  .sym-info-row{display:flex;align-items:center;gap:4px;justify-content:center;flex-wrap:wrap;margin-top:4px}
+  .sym-cnt-badge{background:#ffd700;color:#000;font-size:13px;font-weight:900;min-width:26px;text-align:center;border-radius:5px;padding:2px 6px;font-family:monospace;cursor:pointer}
+  .sym-betval{font-size:12px;color:#ffffff;font-family:monospace;font-weight:700}
+  .sym-tap{font-size:22px;color:#555;text-align:center;line-height:1.4;font-weight:700;margin-top:4px}
+  .sym-badge-wrap{display:flex;align-items:center;gap:3px;justify-content:center}
+  .sym-bet-badge{background:#ffd700;color:#000;font-size:14px;font-weight:900;min-width:28px;text-align:center;border-radius:6px;padding:1px 6px;font-family:monospace;line-height:1.4}
+  .sym-reset{background:#3a0000;color:#ff4444;border:1px solid #cc2200;border-radius:4px;font-size:11px;font-weight:700;padding:1px 5px;cursor:pointer;line-height:1.4;transition:all 0.1s}
+  .sym-reset:hover:not(:disabled){background:#cc2200;color:#fff}
+  .sym-reset:disabled{opacity:0.4;cursor:not-allowed}
+  .sym-pot{font-size:11px;color:#00ff88;font-family:monospace;font-weight:700;text-align:center}
+  .sym-pot-val{color:#00ff88;font-weight:800}
+  .sym-badge-empty{font-size:9px;color:#555;font-style:italic;text-align:center}
 
   /* Info Panel collapsible */
   .info-panel{background:#0d0d1a;border:2px solid #c8a84b44;border-radius:12px;margin-top:10px}
@@ -1569,6 +1730,26 @@
   .info-stat-val.loss-val{color:#ff4444}
   .info-stat-sub{font-size:9px;color:#555;margin-top:2px}
   .info-note{font-size:11px;color:#666;text-align:center;padding:6px;background:#111;border-radius:6px}
+  .info-sym-table{display:flex;flex-direction:column;gap:6px;margin-bottom:10px}
+  .info-sym-row{display:flex;align-items:center;gap:8px;background:#111;border-radius:8px;padding:8px 10px}
+  .info-sym-icon{font-size:22px;min-width:28px;text-align:center}
+  .info-sym-detail{flex:1}
+  .info-sym-name{font-size:11px;color:#aaa;margin-bottom:2px}
+  .info-sym-formula{font-size:12px;color:#888;font-family:monospace}
+  .isy-bet{color:#ffd700;font-weight:700}
+  .isy-win{color:#00ff88;font-weight:700}
+  .info-sym-right{text-align:right}
+  .info-sym-hr{font-size:10px;color:#888}
+  .info-sym-pay{font-size:13px;color:#4488cc;font-weight:700}
+  .info-summary-box{background:#0a0a14;border:1px solid #222;border-radius:8px;padding:10px}
+  .isb-row{display:flex;justify-content:space-between;align-items:center;padding:4px 0;border-bottom:1px solid #1a1a1a}
+  .isb-row:last-child{border-bottom:none}
+  .isb-label{font-size:11px;color:#666}
+  .isb-val{font-size:12px;color:#ffd700;font-weight:700;font-family:monospace}
+  .isb-win{font-size:12px;color:#00ff88;font-weight:700;font-family:monospace}
+  .isb-lose{font-size:12px;color:#ff4444;font-weight:700;font-family:monospace}
+  .pick-pot-item{font-size:10px;color:#888}
+  .pick-pot-win{color:#00ff88;font-weight:700}
   .info-note strong{color:#aaa}
 
   /* Autospin */
@@ -1590,12 +1771,12 @@
 
   /* Picks summary */
   .picks-summary{background:#0a0a14;border:1px solid #333;border-radius:8px;padding:8px;margin-bottom:10px;display:flex;flex-direction:column;gap:6px}
-  .pick-chip{display:flex;align-items:center;gap:6px;font-size:12px;font-family:monospace}
+  .pick-chip{display:flex;align-items:center;gap:6px;font-size:13px;font-family:monospace;color:#fff}
   .chip-em{font-size:16px}
   .chip-bar{background:#fff;color:#000;font-size:8px;font-weight:800;padding:1px 4px;border-radius:2px}
   .chip-77{color:#ff3300;font-weight:800;font-size:12px}
-  .chip-bet{color:#ffd700;font-weight:700;min-width:28px}
-  .chip-arrow{color:#555}
+  .chip-bet{color:#ffd700;font-weight:800;min-width:28px;font-size:14px}
+  .chip-arrow{color:#888;font-weight:700}
   .chip-win{color:#00ff88;font-weight:700}
   .picks-total-row{font-size:11px;color:#888;border-top:1px solid #222;padding-top:6px;margin-top:2px}
   .picks-total-row strong{color:#ffd700}
@@ -1721,6 +1902,7 @@
   .h-vol{font-size:10px;color:#555;min-width:44px}
   .h-detail{flex:1;color:#888;font-size:11px}
   .h-num{color:#ffd700}
+  .h-lose-num{color:#ff4444;font-weight:700}
   .h-win-num{color:#00ff88;font-weight:700}
   .h-credit{color:#aaa;font-size:11px;font-family:monospace;min-width:60px;text-align:right}
 
