@@ -1,0 +1,10 @@
+/* Tailwind v4 alternative */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+body, html {
+  background: #111118;
+  margin: 0;
+  padding: 0;
+}
