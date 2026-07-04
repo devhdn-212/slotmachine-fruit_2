@@ -958,8 +958,7 @@
             <button class="sym-reset" onclick={(e)=>resetPick(def.id, e)} disabled={spinning} title="Reset">×</button>
           </div>
           <div class="sym-pot">Win: <span class="sym-pot-val">{fmt(potWin)}</span></div>
-        {:else}
-          <div class="sym-tap">+</div>
+        
         {/if}
       </div>
     {/each}
